@@ -8,6 +8,7 @@
 pub mod bypass_monitor;
 mod child_env;
 pub mod denial_aggregator;
+mod dns_forwarder;
 mod grpc_client;
 mod identity;
 pub mod l7;
@@ -292,6 +293,37 @@ pub async fn run_sandbox(
     #[cfg(not(target_os = "linux"))]
     #[allow(clippy::no_effect_underscore_binding)]
     let _netns: Option<()> = None;
+
+    // Start DNS forwarder on the host side of the veth so sandbox processes
+    // can resolve DNS. The sandbox netns inherits /etc/resolv.conf from the
+    // pod (pointing to CoreDNS on the K3s service network), but that address
+    // is unreachable from the isolated netns. The forwarder listens on the
+    // host veth IP and relays queries to the original upstream DNS server.
+    #[cfg(target_os = "linux")]
+    let _dns_forwarder = if let Some(ref ns) = netns {
+        match dns_forwarder::read_upstream_nameserver() {
+            Ok(upstream) => match dns_forwarder::DnsForwarderHandle::start(ns.host_ip(), upstream)
+                .await
+            {
+                Ok(handle) => {
+                    if let Err(e) = dns_forwarder::override_resolv_conf(ns.host_ip()) {
+                        warn!(error = %e, "Failed to override /etc/resolv.conf, DNS may not work in sandbox");
+                    }
+                    Some(handle)
+                }
+                Err(e) => {
+                    warn!(error = %e, "Failed to start DNS forwarder, DNS may not work in sandbox");
+                    None
+                }
+            },
+            Err(e) => {
+                warn!(error = %e, "Failed to read upstream nameserver, DNS forwarder not started");
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     // Shared PID: set after process spawn so the proxy can look up
     // the entrypoint process's /proc/net/tcp for identity binding.
